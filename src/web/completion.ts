@@ -1,5 +1,6 @@
 import { Node, Tree } from "web-tree-sitter";
 import {
+    Command,
     CompletionItem,
     CompletionItemKind,
     InsertTextFormat,
@@ -15,6 +16,7 @@ import {
     findScope,
     getScopeKey
 } from "./parser";
+import { callAt } from "./signatureHelp";
 
 // Port of csound-lsp/src/completion.rs: keep the two in step.
 
@@ -53,6 +55,9 @@ const BASE_TYPES = [
 const KEYWORDS = [
     "then", "ithen", "kthen", "fi", "do", "od", "case", "default", "endsw", "void", "true", "false"
 ];
+
+// words followed by an expression, where an opcode is only called with parentheses
+const EXPRESSION_KEYWORDS = ["if", "elseif", "while", "until", "return", "switch", "case"];
 
 // CompletionTriggerKind.Invoked
 const TRIGGER_INVOKED = 1;
@@ -159,7 +164,7 @@ function inCommentOrString(lineBefore: string): boolean {
     return inString;
 }
 
-function inBlockComment(tree: Tree, offset: number): boolean {
+export function inBlockComment(tree: Tree, offset: number): boolean {
     if (offset === 0) { return false; }
     const node = tree.rootNode.descendantForIndex(offset - 1, offset);
     return !!node && node.type === "block_comment" && node.startIndex < offset && offset < node.endIndex;
@@ -251,7 +256,59 @@ function variableItems(doc: DocState, scope: Scope, ctx: CursorContext, items: C
     }
 }
 
-function udoItems(doc: DocState, prefix: string, items: CompletionItem[], seen: Set<string>) {
+function isUdo(doc: DocState, name: string): boolean {
+    if (doc.userDefinitions.userDefinedOpcodes.has(name)) { return true; }
+    for (const udoFile of doc.cachedIncludedUdoFiles.values()) {
+        if (udoFile.userDefinedOpcodes.has(name)) { return true; }
+    }
+    return false;
+}
+
+// unclosed `(` and `[` of a line, outside strings
+function openBrackets(line: string): boolean {
+    let depth = 0;
+    let inString = false;
+    for (let i = 0; i < line.length; i++) {
+        const c = line[i];
+        if (c === "\\" && inString) { i++; }
+        else if (c === "\"") { inString = !inString; }
+        else if (!inString && (c === "(" || c === "[")) { depth++; }
+        else if (!inString && (c === ")" || c === "]")) { depth--; }
+    }
+    return depth > 0;
+}
+
+// Where an opcode is completed as a call, `oscili($0)`: in an expression (after `=`, `(`, an operator, `if`)
+// or among the arguments of a call. At the start of a statement and after the outputs of the classic form
+// (`aout osc|`) both forms are valid, so the name is inserted alone.
+function expectsCall(src: CompletionSources, ctx: CursorContext): boolean {
+    // the name is being edited before its parentheses
+    let after = ctx.offset;
+    while (after < src.doc.text.length && isWordChar(src.doc.text[after])) { after++; }
+    if (src.doc.text[after] === "(") { return false; }
+
+    const before = ctx.beforePrefix.trimEnd();
+    const last = before[before.length - 1];
+    if (last === undefined) { return false; }
+    if ("=([+-*/%^?<>!&|".includes(last)) { return true; }
+    if (last === ",") {
+        const isOpcode = (name: string) => isUdo(src.doc, name) || src.opcodes.has(name);
+        return openBrackets(before) || callAt(ctx.beforePrefix, isOpcode) !== undefined;
+    }
+    const words = before.split(/[^A-Za-z0-9_]/);
+    return EXPRESSION_KEYWORDS.includes(words[words.length - 1]);
+}
+
+const SIGNATURE_HELP: Command = { title: "Signature help", command: "editor.action.triggerParameterHints" };
+
+// `name($0)`, and the signature help opened inside the parentheses
+function callItem(item: CompletionItem, name: string) {
+    item.insertText = `${name}($0)`;
+    item.insertTextFormat = InsertTextFormat.Snippet;
+    item.command = SIGNATURE_HELP;
+}
+
+function udoItems(doc: DocState, prefix: string, asCall: boolean, items: CompletionItem[], seen: Set<string>) {
     const sources: [Map<string, { signature: string }>, string][] = [
         [doc.userDefinitions.userDefinedOpcodes, "User-defined opcode"]
     ];
@@ -263,24 +320,26 @@ function udoItems(doc: DocState, prefix: string, items: CompletionItem[], seen: 
         for (const [name, udo] of opcodes) {
             if (!matchesPrefix(name, prefix) || seen.has(name)) { continue; }
             seen.add(name);
-            items.push({
+            const item: CompletionItem = {
                 label: name,
                 kind: CompletionItemKind.Function,
                 detail: udo.signature,
                 documentation,
                 sortText: `1${name}`
-            });
+            };
+            if (asCall) { callItem(item, name); }
+            items.push(item);
         }
     }
 }
 
-function opcodeItems(opcodes: Map<string, any>, prefix: string, items: CompletionItem[], seen: Set<string>) {
+function opcodeItems(opcodes: Map<string, any>, prefix: string, asCall: boolean, items: CompletionItem[], seen: Set<string>) {
     for (const [name, data] of opcodes) {
         const isValidName = /^[A-Za-z_]/.test(name);
         if (!isValidName || name === CSD_TEMPLATE || !matchesPrefix(name, prefix) || seen.has(name)) { continue; }
         const body = bodyText(data);
         const isSnippet = SNIPPET_PLACEHOLDER.test(body);
-        items.push({
+        const item: CompletionItem = {
             label: name,
             kind: isSnippet ? CompletionItemKind.Snippet : CompletionItemKind.Function,
             detail: data["prefix"],
@@ -288,7 +347,10 @@ function opcodeItems(opcodes: Map<string, any>, prefix: string, items: Completio
             insertText: body,
             insertTextFormat: isSnippet ? InsertTextFormat.Snippet : InsertTextFormat.PlainText,
             sortText: `2${name}`
-        });
+        };
+        // snippets (templates) keep their own body
+        if (asCall && !isSnippet) { callItem(item, name); }
+        items.push(item);
     }
 }
 
@@ -510,8 +572,9 @@ export function complete(src: CompletionSources, pos: Position, triggerKind?: nu
     const items: CompletionItem[] = [];
     const seen = new Set<string>();
     variableItems(doc, scope, ctx, items);
-    udoItems(doc, ctx.prefix, items, seen);
-    opcodeItems(src.opcodes, ctx.prefix, items, seen);
+    const asCall = expectsCall(src, ctx);
+    udoItems(doc, ctx.prefix, asCall, items, seen);
+    opcodeItems(src.opcodes, ctx.prefix, asCall, items, seen);
     keywordItems(ctx.prefix, items);
     return items;
 }

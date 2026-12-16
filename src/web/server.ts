@@ -2,7 +2,8 @@ import { DiagnosticSeverity, DiagnosticTag, TextDocumentSyncKind } from 'vscode-
 import { TextDocument, TextEdit } from 'vscode-languageserver-textdocument';
 import { Parser, Language, Query, Point, Node } from 'web-tree-sitter';
 import { updateTree, DocState, GError, GenericError, isValidType, iterateTree, parseUdoFile, parseManualStructs, udtHoverTitle, UserDefinedType } from './parser';
-import { complete } from './completion';
+import { complete, cursorContext, inBlockComment, regionAt } from './completion';
+import { Sig, callAt, help, signatureIndex, typedSignatures, udoSignature, windowBefore, parseSyntaxLine } from './signatureHelp';
 import { listBrowserCsoundOpcodes } from './csoundOpcodes';
 import { parseCsMeta } from './csmeta';
 import {
@@ -15,6 +16,7 @@ import {
     getGenKey,
     getPreservedLines,
     addListedOpcodes,
+    ListedOpcodes,
     ResolveIncludedUdoResult
 } from './utils';
 
@@ -26,6 +28,7 @@ import {
     InitializeResult,
     Hover,
     CompletionItem,
+    SignatureHelp,
     SemanticTokensBuilder,
     DocumentFormattingParams,
     Diagnostic
@@ -65,6 +68,10 @@ function opWithManualLink(name: string, doc: string, section: "opcodes" | "score
 }
 
 let jsonOpcodes: Map<string, any>;
+// input and output types of the opcodes the browser Csound lists, for the signature help
+let listedOpcodes: ListedOpcodes = new Map();
+// opcode -> signatures written in the manual pages, built at the first signature help
+let manualSignatures: Map<string, Sig[]> | undefined = undefined;
 let jsonFlags: Map<string, any>;
 let jsonMacros: Map<string, any>;
 // struct types a host registers (Cabbage), from the manual's structs.json
@@ -261,6 +268,11 @@ connection.onInitialize(async (params): Promise<InitializeResult> => {
                 resolveProvider: false,
                 triggerCharacters: ['.', ':', '$', '-']
             },
+            signatureHelpProvider: {
+                // space: the classic form `aout oscili kamp, kcps` has no parentheses
+                triggerCharacters: ['(', ',', ' '],
+                retriggerCharacters: [',']
+            },
             documentFormattingProvider: true
         }
     };
@@ -272,6 +284,7 @@ connection.onInitialized(() => {
     listBrowserCsoundOpcodes()
         .then(({ source, opcodes }) => {
             const added = addListedOpcodes(jsonOpcodes, opcodes, source);
+            listedOpcodes = opcodes;
             connection.console.log(`Opcodes listed by ${source}: ${opcodes.size}, ${added} without a manual page`);
             for (const uri of docs.keys()) {
                 validateDocument(uri);
@@ -662,6 +675,46 @@ connection.onCompletion(({ textDocument, position, context }): CompletionItem[] 
         macros: jsonMacros
     }, position, context?.triggerKind);
     return items ?? [];
+});
+
+connection.onSignatureHelp(({ textDocument, position }): SignatureHelp | null => {
+    const doc = docs.get(textDocument.uri);
+    if (!doc || !doc.tree) { return null; }
+    const ctx = cursorContext(doc.text, position);
+    if (!ctx || regionAt(doc.text, ctx.offset, textDocument.uri) !== "orchestra" || inBlockComment(doc.tree, ctx.offset)) {
+        return null;
+    }
+
+    manualSignatures ??= signatureIndex(Object.entries(opcodeFromManual ?? {}));
+    const pages = manualSignatures;
+    const udoOf = (name: string) => {
+        const local = doc.userDefinitions.userDefinedOpcodes.get(name);
+        if (local) { return local; }
+        for (const udoFile of doc.cachedIncludedUdoFiles.values()) {
+            const included = udoFile.userDefinedOpcodes.get(name);
+            if (included) { return included; }
+        }
+        return undefined;
+    };
+    const isOpcode = (name: string) => udoOf(name) !== undefined || jsonOpcodes.has(name) || listedOpcodes.has(name) || pages.has(name);
+    const call = callAt(windowBefore(doc.text, ctx.offset), isOpcode);
+    if (!call) { return null; }
+    const name = call.name;
+
+    const udo = udoOf(name);
+    if (udo) { return help(call, [udoSignature(name, udo)], undefined) ?? null; }
+
+    // the manual page, else the types the browser Csound lists
+    const reference = jsonOpcodes.get(name);
+    const description: string | undefined = reference?.["description"];
+    const sigs = pages.get(name);
+    if (sigs) { return help(call, sigs, description) ?? null; }
+
+    const types = listedOpcodes.get(name);
+    if (types) { return help(call, typedSignatures(name, types), undefined) ?? null; }
+
+    const fromPrefix = reference ? parseSyntaxLine(name, String(reference["prefix"] ?? "")) : undefined;
+    return fromPrefix ? help(call, [fromPrefix], description) ?? null : null;
 });
 
 connection.languages.semanticTokens.on((params) => {

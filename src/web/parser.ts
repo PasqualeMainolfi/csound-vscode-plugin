@@ -182,6 +182,9 @@ export interface Udo {
     signature: string;
     inputs: UdoArg[];
     outputs: UdoArg[];
+    // inputs and outputs as written in the definition, for the signature help
+    inputsText: string;
+    outputsText: string;
     udoType: UdoType;
     isValid: boolean;
 };
@@ -1544,6 +1547,8 @@ function addUserDefinedOpcode(node: Node, key: string, udef: UserDefinitions) {
             signature: signature,
             inputs: argInputs,
             outputs: argOutputs,
+            inputsText: formats[0] ?? "",
+            outputsText: formats[1] ?? "",
             udoType: udoType,
             isValid: true
         };
