@@ -1,6 +1,7 @@
 import { TextDocument } from "vscode-languageserver-textdocument";
 import { Node, Parser, Point, Range, Tree } from "web-tree-sitter";
 import { getCleanNodeText, getNameAndTypeFromLegacyVar } from "./utils";
+import { includeDirs, Includes } from "./includes";
 
 export interface DocState {
     tree: Tree | null;
@@ -10,10 +11,10 @@ export interface DocState {
     userDefinitions: UserDefinitions,
     cachedTypedVars: Map<string, string>,
     cachedIncludedUdoFiles: Map<string, UdoFile>,
-    // .udo files included by the last analysed version of the document
-    includedUdoFiles: Map<string, UdoFile>,
-    // includes that could not be read; retried on save
-    unresolvedUdoFiles: Set<string>
+    // files included by the last analysed version of the document, and where to look for them
+    includes: Includes,
+    // where each #include was found; undefined when it was not, retried on save
+    resolvedIncludes: Map<string, string | undefined>
 };
 
 // NODE COLLECTIONS FOR DIAGNOSTIC PROCESS
@@ -25,7 +26,7 @@ export interface TreeReport {
     udt: Set<string>,
     typedVars: Map<string, string>,
     userDefinitions: UserDefinitions,
-    includedUdoFiles: Map<string, UdoFile>,
+    includes: Includes,
     flags: Map<string, Node>,
     // <CsMeta> blocks of a .csd and `/*<CsMeta> ... */` comments of the other files, whose TOML text the server reads
     csmetaBlocks: Node[]
@@ -210,7 +211,11 @@ export interface UdoFile {
     userDefinedMacros: Map<string, UserDefinedMacro>,
     udoList: Set<string>,
     typeList: Set<string>,
-    macroList: Set<string>
+    macroList: Set<string>,
+    // global variables it defines
+    globalList: Set<string>,
+    // paths of its own #include lines, as written
+    includes: string[]
 };
 
 export function prepareUdoFile(file: string): UdoFile {
@@ -224,14 +229,24 @@ export function prepareUdoFile(file: string): UdoFile {
         userDefinedMacros: new Map<string, UserDefinedMacro>(),
         udoList: new Set<string>(),
         typeList: new Set<string>(),
-        macroList: new Set<string>()
+        macroList: new Set<string>(),
+        globalList: new Set<string>(),
+        includes: []
     };
 }
 
-export function parseUdoFile(udoFile: UdoFile, parser: Parser) {
+// The path of an #include line. Csound accepts any extension: .udo, .orc, .inc, none.
+function includedPath(includeNode: Node): string {
+    const file = includeNode.childForFieldName("included_file")?.text ?? "";
+    return file.replace(/^[<"]/, "").replace(/[>"]$/, "").trim();
+}
+
+export function parseUdoFile(udoFile: UdoFile, parser: Parser, macros: Map<string, any>) {
     udoFile.udoList.clear();
     udoFile.typeList.clear();
     udoFile.macroList.clear();
+    udoFile.globalList.clear();
+    udoFile.includes = [];
     udoFile.userDefinedOpcodes = new Map<string, Udo>();
     udoFile.userDefinedTypes = new Map<string, UserDefinedType>();
     udoFile.userDefinedMacros = new Map<string, UserDefinedMacro>();
@@ -305,6 +320,13 @@ export function parseUdoFile(udoFile: UdoFile, parser: Parser) {
         udoFile.userDefinedOpcodes = userLocalDefinitions.userDefinedOpcodes;
         udoFile.userDefinedTypes = userLocalDefinitions.userDefinedTypes;
         udoFile.userDefinedMacros = userLocalDefinitions.userDefinedMacros;
+
+        // same rules as an open document
+        const report = iterateTree(tree, macros);
+        udoFile.includes = report.includes.files;
+        for (const [name, globalVar] of report.userDefinitions.userDefinedGlobalVars) {
+            if (!globalVar.isUndefined && globalVar.definitionLocation !== undefined) { udoFile.globalList.add(name); }
+        }
         // only extracted text is kept: free the WASM tree
         tree.delete();
     }
@@ -338,8 +360,8 @@ export function updateTree(parser: Parser, document: TextDocument, docs: Map<str
             userDefinitions: oldState ? oldState.userDefinitions : initializeUserDefinitions(),
             cachedTypedVars: oldState ? oldState.cachedTypedVars : new Map<string, string>(),
             cachedIncludedUdoFiles: oldState ? oldState.cachedIncludedUdoFiles : new Map<string, UdoFile>(),
-            includedUdoFiles: oldState ? oldState.includedUdoFiles : new Map<string, UdoFile>(),
-            unresolvedUdoFiles: oldState ? oldState.unresolvedUdoFiles : new Set<string>()
+            includes: oldState ? oldState.includes : { files: [], dirs: [] },
+            resolvedIncludes: oldState ? oldState.resolvedIncludes : new Map<string, string | undefined>()
         });
         // trees live in WASM memory and are not garbage collected
         oldState?.tree?.delete();
@@ -368,7 +390,7 @@ function initializeTreeReport(): TreeReport {
         udt: new Set<string>(),
         typedVars: new Map<string, string>(),
         userDefinitions: initializeUserDefinitions(),
-        includedUdoFiles: new Map<string, UdoFile>(),
+        includes: { files: [], dirs: [] },
         flags: new Map<string, Node>(),
         csmetaBlocks: []
     };
@@ -505,6 +527,7 @@ export function iterateTree(tree: Tree, macros: any, knownTypes: Map<string, Use
     report.udt = new Set(knownTypes.keys());
     let hasCabbageStart = false;
     let hasCabbageAraStart = false;
+    const testedMacros = new Set<string>();
 
     while (toVisit.length > 0) {
         const currentNode = toVisit.pop()!;
@@ -557,6 +580,7 @@ export function iterateTree(tree: Tree, macros: any, knownTypes: Map<string, Use
                     pk === "struct_definition" ||
                     pk === "macro_args" ||
                     pk === "flag_content" ||
+                    pk === "ifdef_directive" ||
                     pk === "instrument_definition" ||
                     pk === "cabbage_statement" ||
                     pk === "cabbage_property" ||
@@ -612,6 +636,11 @@ export function iterateTree(tree: Tree, macros: any, knownTypes: Map<string, Use
                         }
                     }
                 }
+                break;
+            case "ifdef_directive":
+                // the name may be undefined, that is what the directive asks
+                const testedMacro = currentNode.children.find(child => child?.type === "identifier");
+                if (testedMacro) { testedMacros.add(getCleanNodeText(testedMacro.text)); }
                 break;
             case "macro_define":
                 const macroNameNode = currentNode.childForFieldName("macro_name");
@@ -705,13 +734,8 @@ export function iterateTree(tree: Tree, macros: any, knownTypes: Map<string, Use
                 }
                 break;
             case "include_directive":
-                const includedNode = currentNode.childForFieldName("included_file");
-                let iFile = includedNode?.text ?? "";
-                iFile = iFile.replace(/^[<"]/, "").replace(/[>"]$/, "").trim();
-                if (iFile.endsWith(".udo")) {
-                    const uf = prepareUdoFile(iFile);
-                    report.includedUdoFiles.set(iFile, uf);
-                }
+                const iFile = includedPath(currentNode);
+                if (iFile) { report.includes.files.push(iFile); }
                 break;
             case "control_statement":
                 const controlKind = currentNode.children
@@ -767,6 +791,7 @@ export function iterateTree(tree: Tree, macros: any, knownTypes: Map<string, Use
                 }
                 break;
             case "options_block":
+                report.includes.dirs.push(...includeDirs(currentNode.text));
                 const children = currentNode.children;
                 for (const child of children) {
                     if (child.type === "flag_content") {
@@ -847,6 +872,14 @@ export function iterateTree(tree: Tree, macros: any, knownTypes: Map<string, Use
             const child = currentNode.child(i);
             if (child) { toVisit.push(child); }
 
+        }
+    }
+
+    // a macro tested by #ifdef or #ifndef is used, even when the #define comes later (include guards)
+    for (const scope of [...report.userDefinitions.userDefinedLocalVars.values(), report.userDefinitions.userDefinedGlobalVars]) {
+        for (const name of testedMacros) {
+            const varRef = scope.get(name);
+            if (varRef) { varRef.isUnused = false; }
         }
     }
 

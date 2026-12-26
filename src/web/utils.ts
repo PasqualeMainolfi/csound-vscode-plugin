@@ -2,7 +2,11 @@ import { Parser, Point, Query, Tree, Node } from "web-tree-sitter";
 
 export interface ResolveIncludedUdoRequest {
     documentPath: string,
-    udoPath: string
+    // the file with the #include line: the document or a file it includes
+    includingPath: string,
+    udoPath: string,
+    // INCDIR folders
+    includeDirs: string[]
 }
 
 export interface ResolveIncludedUdoResult {

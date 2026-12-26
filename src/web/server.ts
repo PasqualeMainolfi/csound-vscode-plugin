@@ -1,11 +1,12 @@
 import { DiagnosticSeverity, DiagnosticTag, TextDocumentSyncKind } from 'vscode-languageserver';
 import { TextDocument, TextEdit } from 'vscode-languageserver-textdocument';
 import { Parser, Language, Query, Point, Node } from 'web-tree-sitter';
-import { updateTree, DocState, GError, GenericError, isValidType, iterateTree, parseUdoFile, parseManualStructs, udtHoverTitle, UserDefinedType } from './parser';
+import { updateTree, DocState, GError, GenericError, isValidType, iterateTree, parseUdoFile, prepareUdoFile, parseManualStructs, udtHoverTitle, UserDefinedType } from './parser';
 import { complete, cursorContext, inBlockComment, regionAt } from './completion';
 import { Sig, callAt, help, signatureIndex, typedSignatures, udoSignature, windowBefore, parseSyntaxLine } from './signatureHelp';
 import { listBrowserCsoundOpcodes } from './csoundOpcodes';
 import { parseCsMeta } from './csmeta';
+import { refreshIncludedFiles } from './includes';
 import {
     SEMANTIC_TOKEN_TYPE,
     getSemanticTokens,
@@ -309,7 +310,7 @@ function validateDocument(uri: string) {
     const diagnosticReport = iterateTree(doc.tree, jsonMacros, hostTypes);
     doc.cachedTypedVars = diagnosticReport.typedVars;
     doc.userDefinitions = diagnosticReport.userDefinitions;
-    doc.includedUdoFiles = diagnosticReport.includedUdoFiles;
+    doc.includes = diagnosticReport.includes;
 
     for (const [flag, flagNode] of diagnosticReport.flags.entries()) {
         if (!isKnownFlag(flag)) {
@@ -453,10 +454,10 @@ function validateDocument(uri: string) {
 
         const pKind = findedNode.parent?.type || "";
         for (const nodeRange of varRef.references) {
-            // macros defined in included .udo files are not undefined
-            const pflag = pKind === "macro_usage" && Array
+            // macros and global variables defined in included files are not undefined
+            const pflag = Array
                 .from(doc.cachedIncludedUdoFiles.values())
-                .some(udoFile => udoFile.macroList.has(varRef.varName));
+                .some(udoFile => (pKind === "macro_usage" ? udoFile.macroList : udoFile.globalList).has(varRef.varName));
             if (!pflag) {
                 const currentDiagnostic: Diagnostic = {
                     range: {
@@ -486,51 +487,37 @@ function validateDocument(uri: string) {
     });
 }
 
-// Reads the included .udo files through the client. With `onlyNew`, only files that
+// Reads the included files through the client. With `onlyNew`, only files that
 // were never read are requested. Returns true when the known definitions changed.
 async function resolveIncludedUdoFiles(uri: string, onlyNew: boolean): Promise<boolean> {
     const doc = docs.get(uri);
     if (!doc) { return false; }
 
-    let changed = false;
-    for (const [udoFilePath, udoFileCaptured] of doc.includedUdoFiles.entries()) {
-        const cached = doc.cachedIncludedUdoFiles.get(udoFilePath);
-        if (onlyNew && (cached || doc.unresolvedUdoFiles.has(udoFilePath))) { continue; }
-
-        try {
-            const result = await connection.sendRequest<ResolveIncludedUdoResult | undefined>("csound-lsp/resolveIncludedUdo", {
-                documentPath: uri,
-                udoPath: udoFilePath
-            });
-
-            if (!result || result.content === undefined) {
-                doc.unresolvedUdoFiles.add(udoFilePath);
-                continue;
+    return refreshIncludedFiles(
+        doc,
+        uri,
+        // the document may change while the files are read
+        () => (docs.get(uri) ?? doc).includes,
+        onlyNew,
+        async (udoPath, includingPath, includeDirs) => {
+            try {
+                return await connection.sendRequest<ResolveIncludedUdoResult | undefined>("csound-lsp/resolveIncludedUdo", {
+                    documentPath: uri, includingPath, udoPath, includeDirs
+                }) ?? undefined;
+            } catch (err) {
+                connection.console.warn(`Something went wrong in resolve included file: ${err}`);
+                return undefined;
             }
-            doc.unresolvedUdoFiles.delete(udoFilePath);
-            if (cached && cached.contentHash === result.contentHash) { continue; }
-
-            const udoFile = cached ?? udoFileCaptured;
+        },
+        result => {
+            const udoFile = prepareUdoFile(result.uri);
             udoFile.content = result.content;
             udoFile.contentHash = result.contentHash;
             udoFile.fileName = result.pathBaseName;
-            parseUdoFile(udoFile, parser);
-            doc.cachedIncludedUdoFiles.set(udoFilePath, udoFile);
-            changed = true;
-        } catch (err) {
-            connection.console.warn(`Something went wrong in resolve .udo file: ${err}`);
+            parseUdoFile(udoFile, parser, jsonMacros);
+            return udoFile;
         }
-    }
-
-    // the document may have changed while the files were read
-    const current = docs.get(uri) ?? doc;
-    for (const cachedPath of Array.from(current.cachedIncludedUdoFiles.keys())) {
-        if (!current.includedUdoFiles.has(cachedPath)) {
-            current.cachedIncludedUdoFiles.delete(cachedPath);
-            changed = true;
-        }
-    }
-    return changed;
+    );
 }
 
 documents.onDidChangeContent(async (change) => {
@@ -547,7 +534,6 @@ documents.onDidSave(async (change) => {
     const doc = docs.get(uri);
     if (!doc) { return; }
     // included files may have been edited meanwhile: read them all again
-    doc.unresolvedUdoFiles.clear();
     if (await resolveIncludedUdoFiles(uri, false)) {
         validateDocument(uri);
     }
